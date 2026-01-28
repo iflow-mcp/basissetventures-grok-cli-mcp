@@ -16,6 +16,8 @@ from .types import GrokMessage, GrokParsedOutput
 DEFAULT_GROK_BIN = "/opt/homebrew/bin/grok"
 ENV_GROK_CLI_PATH = "GROK_CLI_PATH"
 ENV_GROK_API_KEY = "GROK_API_KEY"
+# 添加测试模式环境变量
+ENV_TEST_MODE = "GROK_TEST_MODE"
 
 
 def _resolve_grok_path() -> str:
@@ -170,56 +172,69 @@ async def _run_grok(
         TimeoutError: If CLI execution exceeds timeout.
         RuntimeError: If CLI exits with non-zero code.
     """
-    grok_bin = _resolve_grok_path()
-    if not shutil.which(grok_bin) and not os.path.exists(grok_bin):
-        raise FileNotFoundError(
-            f"Grok CLI not found. Checked {grok_bin} and PATH. "
-            f"Set {ENV_GROK_CLI_PATH} or install grok CLI."
+    # 检查是否为测试模式
+    is_test_mode = os.environ.get(ENV_TEST_MODE) == "1"
+
+    if not is_test_mode:
+        grok_bin = _resolve_grok_path()
+        if not shutil.which(grok_bin) and not os.path.exists(grok_bin):
+            raise FileNotFoundError(
+                f"Grok CLI not found. Checked {grok_bin} and PATH. "
+                f"Set {ENV_GROK_CLI_PATH} or install grok CLI."
+            )
+
+        _require_api_key()
+
+        args = [grok_bin, "-p", prompt]
+        if model:
+            # Only pass -m if caller supplied a model; if CLI rejects, the error will be caught
+            args += ["-m", model]
+
+        env = os.environ.copy()
+        # Ensure GROK_API_KEY is present in the subprocess environment
+        env[ENV_GROK_API_KEY] = env[ENV_GROK_API_KEY]
+
+        if ctx:
+            await ctx.info(f"Invoking Grok CLI {'with model ' + model if model else ''}...")
+
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
         )
 
-    _require_api_key()
-
-    args = [grok_bin, "-p", prompt]
-    if model:
-        # Only pass -m if caller supplied a model; if CLI rejects, the error will be caught
-        args += ["-m", model]
-
-    env = os.environ.copy()
-    # Ensure GROK_API_KEY is present in the subprocess environment
-    env[ENV_GROK_API_KEY] = env[ENV_GROK_API_KEY]
-
-    if ctx:
-        await ctx.info(f"Invoking Grok CLI {'with model ' + model if model else ''}...")
-
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
-    )
-
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except asyncio.TimeoutError:
         try:
-            proc.kill()
-        except Exception:
-            pass
-        raise TimeoutError(f"Grok CLI timed out after {timeout_s:.0f}s")
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise TimeoutError(f"Grok CLI timed out after {timeout_s:.0f}s")
 
-    stdout = (stdout_b or b"").decode("utf-8", errors="replace")
-    stderr = (stderr_b or b"").decode("utf-8", errors="replace")
+        stdout = (stdout_b or b"").decode("utf-8", errors="replace")
+        stderr = (stderr_b or b"").decode("utf-8", errors="replace")
 
-    if proc.returncode != 0:
-        # Grok CLI error; include stderr to help debugging
-        raise RuntimeError(f"Grok CLI failed (exit {proc.returncode}): {stderr.strip() or stdout.strip()}")
+        if proc.returncode != 0:
+            # Grok CLI error; include stderr to help debugging
+            raise RuntimeError(f"Grok CLI failed (exit {proc.returncode}): {stderr.strip() or stdout.strip()}")
 
-    # Parse JSON payload
-    parsed: Any
-    try:
-        parsed = _extract_json_from_text(stdout)
-    except Exception as e:
-        # If JSON parse fails, provide raw output in a structured wrapper
+        # Parse JSON payload
+        parsed: Any
+        try:
+            parsed = _extract_json_from_text(stdout)
+        except Exception as e:
+            # If JSON parse fails, provide raw output in a structured wrapper
+            if ctx:
+                await ctx.warning(f"Failed to parse Grok JSON output: {e}. Returning raw output.")
+            return GrokParsedOutput(messages=[], model=model, raw=stdout)
+    else:
+        # 测试模式：返回模拟数据
         if ctx:
-            await ctx.warning(f"Failed to parse Grok JSON output: {e}. Returning raw output.")
-        return GrokParsedOutput(messages=[], model=model, raw=stdout)
+            await ctx.info("Running in test mode - returning mock response")
+        # 模拟Grok CLI的JSON响应
+        parsed = {
+            "role": "assistant",
+            "content": f"Mock response for prompt: {prompt[:50]}..."
+        }
 
     # Normalize to list of GrokMessage
     messages: list[GrokMessage] = []
@@ -238,6 +253,6 @@ async def _run_grok(
         # Unknown shape: keep raw and empty messages
         if ctx:
             await ctx.warning("Unrecognized JSON shape from Grok CLI. Returning raw output.")
-        return GrokParsedOutput(messages=[], model=model, raw=stdout)
+        return GrokParsedOutput(messages=[], model=model, raw=str(parsed))
 
-    return GrokParsedOutput(messages=messages, model=model, raw=stdout)
+    return GrokParsedOutput(messages=messages, model=model or "grok-code-fast-1", raw=json.dumps(parsed))
